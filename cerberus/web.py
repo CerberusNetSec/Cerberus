@@ -444,7 +444,12 @@ def create_app(cfg: Config, db: Store, engine: Engine, notifier: Notifier, polle
         password_hash, salt = hash_password(new)
         await _run(db.user_update, who["user_id"], {"password_hash": password_hash, "salt": salt})
         await record(request, "password_changed", actor(who))
-        return {"ok": True}
+        # Anyone else signed in as this user is signed out; this browser gets a new session.
+        await _run(db.session_delete_user, who["user_id"])
+        auth.forget_user(who["user_id"])
+        response = JSONResponse({"ok": True})
+        _session_cookie(response, request, await _run(auth.start_session, who["user_id"]))
+        return response
 
     # --- single sign-on ------------------------------------------------------
     @app.get("/api/auth/oidc/login")
@@ -483,9 +488,10 @@ def create_app(cfg: Config, db: Store, engine: Engine, notifier: Notifier, polle
             return fail("your account is not in a group that may use Cerberus; ask an administrator")
         row = await _run(db.user_by_subject, ident["subject"])
         if row is None:
-            taken = await _run(db.user_by_name, ident["username"])
-            if taken:  # a local account already has that name: keep them apart
-                ident["username"] = f"{ident['username']}@sso"[:64]
+            wanted, n = ident["username"], 1
+            while await _run(db.user_by_name, ident["username"]):  # another account has that name: keep them apart
+                suffix = "@sso" if n == 1 else f"@sso{n}"
+                ident["username"], n = wanted[:64 - len(suffix)] + suffix, n + 1
             user_id = await _run(db.user_add, {**ident, "source": "sso", "created": time.time()})
         else:
             if row["disabled"]:

@@ -218,6 +218,10 @@ allowed connections (lateral movement, beaconing, large transfers, exposed
 services, port scans and sweeps) work on them. Cisco ASA's NSEL and IPFIX
 firewall events mark denied connections as blocked.
 
+- NetFlow exports each direction of a connection by itself. The answering half
+  is recognised by its ports and stored as `flow_reply`, and the detectors
+  leave it out; otherwise a busy server would look like a port scanner. If an
+  exporter sends only the answering direction, turn on flow export for both.
 - One event per flow record: a busy core router exports thousands a second.
   Export from the edges and server networks, or sample at the exporter, and see
   [Running at scale](#running-at-scale) for the rate one instance handles.

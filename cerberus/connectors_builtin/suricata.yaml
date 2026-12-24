@@ -52,6 +52,20 @@ rules:
     map:
       action: {drop: block, _default: allow}
 
+  # netflow records are one per direction. From a service port to a client's: the answer to a
+  # connection, not one of its own (it would look like the server scanning the client).
+  - name: netflow-reply
+    when: {message: '^(?=.*"event_type"\s*:\s*"netflow")(?=.*"src_port"\s*:\s*\d{1,3}\b)(?=.*"dest_port"\s*:\s*\d{4,5}\b)'}
+    parser: json
+    rename:
+      event_type: eve_type
+      host: hostname
+      dest_ip: dst_ip
+      dest_port: dst_port
+      in_iface: interface
+      netflow.bytes: bytes_sent
+    set: {event_type: flow_reply}
+
   - name: netflow
     when: {message: '"event_type"\s*:\s*"netflow"'}
     parser: json

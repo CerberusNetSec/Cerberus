@@ -200,11 +200,23 @@ class LateralMovement(_PortDetector):
 
 @persistent
 class _Beat:
-    __slots__ = ("last", "gaps")
+    __slots__ = ("last", "gaps", "ports")
 
     def __init__(self, size: int):
         self.last = 0.0
         self.gaps: deque = deque(maxlen=size)
+        self.ports: deque | None = None  # flow records only: client ports of the connections counted
+
+    def continues(self, port: int) -> bool:
+        """Whether a flow record is more of a connection already counted. An exporter reports a
+        long connection again at every active timeout, which is as regular as any beacon."""
+        ports = getattr(self, "ports", None)  # absent in state saved before 1.2.1
+        if ports is None:
+            ports = self.ports = deque(maxlen=64)
+        if port in ports:
+            return True
+        ports.append(port)
+        return False
 
 
 class Beaconing(Detector):
@@ -240,6 +252,8 @@ class Beaconing(Detector):
         key = (ev.src_ip, ev.dst_ip, ev.dst_port)
         beat = self._get(key, lambda: _Beat(need), now)
         if beat is None:
+            return
+        if ev.connector == "netflow" and ev.src_port is not None and beat.continues(ev.src_port):
             return
         gap = now - beat.last
         if beat.last and gap < 5:

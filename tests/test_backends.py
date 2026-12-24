@@ -194,7 +194,11 @@ def test_one_leader_at_a_time(cluster):
         assert other.try_acquire()  # a different deployment's processors
         a.release()  # the holder's connection ends, as when it exits or crashes
         assert not a.still_held()
-        assert b.try_acquire()
+        # The server frees the lock when it notices the session has ended, a moment later.
+        deadline = time.monotonic() + 10
+        while not (taken := b.try_acquire()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert taken
         assert not a.try_acquire()
     finally:
         for lock in (a, b, other):

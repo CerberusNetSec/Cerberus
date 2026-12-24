@@ -7057,6 +7057,7 @@
      "priority": 1,
      "rules": [
       "flow-end",
+      "flow-reply",
       "flow"
      ]
     },
@@ -7069,6 +7070,7 @@
      "rules": [
       "alert",
       "flow",
+      "netflow-reply",
       "netflow",
       "anomaly",
       "record"

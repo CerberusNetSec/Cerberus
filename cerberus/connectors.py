@@ -34,10 +34,13 @@ BUILTIN_DIR = Path(__file__).parent / "connectors_builtin"
 
 _STR_FIELDS = ("event_type", "action", "proto", "user", "interface", "state", "level")
 _INT_FIELDS = ("src_port", "dst_port", "bytes")
+_BYTES_MAX = 2**63 - 1  # what the storage backends' integer columns hold
 _IP_FIELDS = ("src_ip", "dst_ip")
 _COND_FIELDS = ("app", "message", "hostname", "raw")
-_KV = re.compile(r'''([\w.\-]+)=("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S*)''')
-_KV_COLON = re.compile(r'([\w.\-]+):"((?:[^"\\]|\\.)*)"')
+# Keys start at a word's start and are of limited length: tried from every character of a
+# long word, one 8 KB message could take seconds.
+_KV = re.compile(r'''(?<![\w.\-])([\w.\-]{1,64})=("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S*)''')
+_KV_COLON = re.compile(r'(?<![\w.\-])([\w.\-]{1,64}):"((?:[^"\\]|\\.)*)"')
 _CEF_KEY = re.compile(r"(?:^|(?<=\s))([A-Za-z0-9_.\-\[\]]+)=")
 _CEF_HEADER = ("cef_format", "cef_vendor", "cef_product", "cef_device_version", "cef_signature_id", "cef_name",
                "cef_severity")
@@ -232,7 +235,7 @@ class Rule:
             start = text.find("{")
             try:
                 data = json.loads(text[start:]) if start >= 0 else None
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: nested thousands deep
                 return None
             if not isinstance(data, dict):
                 return None
@@ -358,11 +361,19 @@ class ConnectorRegistry:
         return ev
 
 
+def _plain(text: str) -> str:
+    """Text every storage backend accepts: JSON escapes can produce NUL characters and lone
+    surrogates, which PostgreSQL and SQLite refuse (and with them the whole write)."""
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    return text if text.isascii() else text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _normalise(ev: Event, fields: dict) -> None:
     for name in _STR_FIELDS:
         value = fields.pop(name, None)
         if value is not None:
-            setattr(ev, name, str(value).strip()[:128])
+            setattr(ev, name, _plain(str(value)).strip()[:128])
     for name in _INT_FIELDS:
         value = fields.pop(name, None)
         if value not in (None, ""):
@@ -370,7 +381,7 @@ def _normalise(ev: Event, fields: dict) -> None:
                 number = int(str(value))
             except ValueError:
                 continue
-            if number >= 0 and (name == "bytes" or number <= 65535):
+            if 0 <= number <= (_BYTES_MAX if name == "bytes" else 65535):
                 setattr(ev, name, number)
     for name in _IP_FIELDS:
         value = fields.pop(name, None)
@@ -378,7 +389,7 @@ def _normalise(ev: Event, fields: dict) -> None:
             setattr(ev, name, clean_ip(str(value)))
     hostname = fields.pop("hostname", None)
     if hostname:
-        ev.hostname = str(hostname)[:128]
+        ev.hostname = _plain(str(hostname))[:128]
     ev.action = ev.action.lower()
     ev.proto = ev.proto.lower()
     ev.level = ev.level.lower()
@@ -392,5 +403,5 @@ def _normalise(ev: Event, fields: dict) -> None:
             break
         if value in (None, ""):
             continue
-        extra[str(key)[:48]] = str(value)[:256]
+        extra[_plain(str(key))[:48]] = _plain(str(value))[:256]
     ev.extra = extra

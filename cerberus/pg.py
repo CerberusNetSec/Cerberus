@@ -8,21 +8,28 @@ search is case-insensitive (ILIKE), like SQLite's LIKE, and every ordering
 breaks ties the same way as the SQLite backend.
 
 A Batch is written to ClickHouse and then to PostgreSQL. The two are not one
-transaction: if the second write fails, that second's events are stored and
-its alert changes are not (they are logged and lost, as a failed SQLite write
-loses the whole second).
+transaction, so each part of the Batch is emptied once stored: the engine keeps
+a batch that failed and writes it again, and only what is missing is written.
+
+Connections that PostgreSQL has closed (a restart, a failover, a firewall that
+drops idle sessions) are replaced as they are next used.
 """
 from __future__ import annotations
 
 import json
+import logging
 import queue
+import time
 from contextlib import contextmanager
 
 from .ch import ClickHouseEvents
 from .models import SEVERITIES
 from .storage import Batch, Leadership, Store
 
+log = logging.getLogger("cerberus.postgres")
+
 POOL = 6
+IDLE_CHECK_SECONDS = 30  # a connection unused for longer is tested before it is trusted
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -156,28 +163,47 @@ class _AdvisoryLock(Leadership):
 
 class PostgresStore(Store):
     def __init__(self, url: str, events: ClickHouseEvents):
-        import psycopg  # optional dependency: only clustered storage needs it
-        from psycopg.rows import dict_row
-
         self.events = events
         self._url = url
-        self._pool: queue.SimpleQueue = queue.SimpleQueue()
-        self._conns = [psycopg.connect(url, autocommit=True, row_factory=dict_row) for _ in range(POOL)]
-        for conn in self._conns:
-            self._pool.put(conn)
+        self._pool: queue.SimpleQueue = queue.SimpleQueue()  # (connection, when it last worked)
+        self._closed = False
+        for conn in [self._connect() for _ in range(POOL)]:
+            self._pool.put((conn, time.monotonic()))
         with self._tx() as conn:
             # Several processes (collectors, processor) may start at once: one creates the tables.
             conn.execute("SELECT pg_advisory_xact_lock(7243829041)")
             conn.execute(SCHEMA)
 
     # --- plumbing -------------------------------------------------------------------------
+    def _connect(self):
+        import psycopg  # optional dependency: only clustered storage needs it
+        from psycopg.rows import dict_row
+        return psycopg.connect(self._url, autocommit=True, row_factory=dict_row, connect_timeout=10, keepalives=1,
+                               keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+
+    def _usable(self, conn, used: float):
+        """conn if it still works, else a new connection in its place."""
+        if not conn.closed and time.monotonic() - used > IDLE_CHECK_SECONDS:
+            try:
+                conn.execute("SELECT 1")
+            except Exception:
+                conn.close()
+        if not conn.closed:
+            return conn
+        if self._closed:
+            raise RuntimeError("storage is closed")
+        fresh = self._connect()
+        log.info("reconnected to PostgreSQL")
+        return fresh
+
     @contextmanager
     def _conn(self):
-        conn = self._pool.get()
+        conn, used = self._pool.get()
         try:
+            conn = self._usable(conn, used)
             yield conn
         finally:
-            self._pool.put(conn)
+            self._pool.put((conn, time.monotonic()))
 
     @contextmanager
     def _tx(self):
@@ -193,8 +219,17 @@ class PostgresStore(Store):
             return conn.execute(sql, params).rowcount
 
     def close(self) -> None:
-        for conn in self._conns:
+        self._closed = True
+        closed = []
+        for _ in range(POOL):
+            try:
+                conn, _used = self._pool.get(timeout=10)  # waits for a query still running
+            except queue.Empty:
+                break
             conn.close()
+            closed.append(conn)
+        for conn in closed:
+            self._pool.put((conn, 0.0))  # a late caller gets an error rather than waiting for ever
         self.events.close()
 
     # --- settings -------------------------------------------------------------------------------
@@ -225,7 +260,12 @@ class PostgresStore(Store):
 
     # --- the pipeline's writes -------------------------------------------------------------------
     def write_batch(self, batch: Batch) -> None:
-        self.events.write(batch.events, batch.stats, batch.ports)
+        self.events.write(batch.events, [], [])
+        batch.events = []
+        self.events.write([], batch.stats, [])
+        batch.stats = []
+        self.events.write([], [], batch.ports)
+        batch.ports = []
         if not (batch.devices or batch.new_alerts or batch.alert_updates or batch.notices or batch.suppression_hits):
             return
         with self._tx() as conn, conn.cursor() as cur:

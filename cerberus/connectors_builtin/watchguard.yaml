@@ -52,11 +52,11 @@ rules:
   # Authentication of Firewall user [jdoe@Firebox-DB] from 203.0.113.5 was rejected, password is incorrect
   # Management user admin@Firebox-DB from 203.0.113.5 log in attempt was rejected - Invalid credentials
   - name: login-failed
-    pattern: '(?i)\buser \[?(?P<user>[^\s@\]]+)(?:@(?P<auth_server>[^\s\]]+))?\]? from (?P<src_ip>[0-9a-fA-F.:]+)\b.*?(?:rejected|failed|incorrect|invalid|denied)'
+    pattern: '(?i)\buser \[?(?P<user>[^\s@\]]+)(?:@(?P<auth_server>[^\s\]]+))?\]? from (?P<src_ip>[0-9a-fA-F.:]+)\b.{0,200}?(?:rejected|failed|incorrect|invalid|denied)'
     set: {event_type: auth_failure}
 
   - name: login
-    pattern: '(?i)\buser \[?(?P<user>[^\s@\]]+)(?:@(?P<auth_server>[^\s\]]+))?\]? from (?P<src_ip>[0-9a-fA-F.:]+)\b.*?(?:logged in|log in .*?succeeded|authenticated|login succeeded)'
+    pattern: '(?i)\buser \[?(?P<user>[^\s@\]]+)(?:@(?P<auth_server>[^\s\]]+))?\]? from (?P<src_ip>[0-9a-fA-F.:]+)\b.{0,200}?(?:logged in|log in .{0,60}?succeeded|authenticated|login succeeded)'
     set: {event_type: auth_success}
 
   - name: config-change

@@ -36,7 +36,7 @@ rules:
 
   - name: link-state-bsd-linux
     source: raw
-    pattern: '(?i)\b(?P<interface>[a-z][\w./\-]*): link (?:state changed to |is |becomes )?(?P<state>up|down)\b'
+    pattern: '(?i)\b(?P<interface>[a-z][\w./\-]{0,63}): link (?:state changed to |is |becomes )?(?P<state>up|down)\b'
     set: {event_type: link_state}
 
   - name: link-state-switch

@@ -94,7 +94,11 @@ class Collector:
                     self.parse_errors += 1
                     if self.parse_errors <= 20:
                         log.exception("failed to parse a message from %s", source_ip)
-            await self.publisher.publish(records)  # back-pressure: the queue fills while this waits
+            try:
+                await self.publisher.publish(records)  # back-pressure: the queue fills while this waits
+            except Exception:  # this loop ending would stop the collector while it still looked healthy
+                self.dropped += len(items)
+                log.exception("could not publish or spool a batch; %d messages lost", len(items))
 
     # --- background --------------------------------------------------------------------
     async def _refresh_pins(self) -> None:

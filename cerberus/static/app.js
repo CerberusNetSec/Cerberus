@@ -971,7 +971,8 @@ CERBERUS_CENTRAL_TOKEN=${esc(token)}</pre>
 
 /* --- events --- */
 const EVENT_TYPES = ['traffic', 'threat', 'auth_failure', 'auth_success', 'link_state', 'config_change',
-  'security_violation', 'stp_guard', 'loop_detected', 'stp_change', 'mac_flap', 'system', 'system_restart', 'other'];
+  'security_violation', 'stp_guard', 'loop_detected', 'stp_change', 'mac_flap', 'system', 'system_restart',
+  'session_start', 'session_end', 'flow_reply', 'network_access', 'web', 'ids', 'ids_anomaly', 'other'];
 pages.events = {
   interval: 5000,
   render() {

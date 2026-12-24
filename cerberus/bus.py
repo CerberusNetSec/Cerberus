@@ -175,6 +175,7 @@ class Spool:
         self._next = int(files[-1].stem) + 1 if files else 1
         self._open = None
         self._open_count = 0
+        self._failing = False  # the last write to disk failed
 
     def files(self) -> list[Path]:
         return sorted(self.dir.glob("*.jsonl"))
@@ -193,16 +194,26 @@ class Spool:
         return bool(self.files())
 
     def append(self, records: list[tuple]) -> None:
-        """records: (topic, key, value); a spool line is [topic, key, value]."""
-        for topic, key, value in records:
-            if self._open is None or self._open_count >= SPOOL_FILE_EVENTS:
-                self._close_open()
-                self._open = open(self.dir / f"{self._next:012d}.jsonl", "ab")
-                self._next += 1
-                self._open_count = 0
-            self._open.write(json.dumps([topic, key.decode("utf-8", "replace"), value.decode()]).encode() + b"\n")
-            self._open_count += 1
-        self._open.flush()
+        """records: (topic, key, value); a spool line is [topic, key, value]. What the disk
+        will not take (it is full, or has gone read-only) is counted as dropped."""
+        try:
+            for topic, key, value in records:
+                if self._open is None or self._open_count >= SPOOL_FILE_EVENTS:
+                    self._close_open()
+                    self._open = open(self.dir / f"{self._next:012d}.jsonl", "ab")
+                    self._next += 1
+                    self._open_count = 0
+                self._open.write(json.dumps([topic, key.decode("utf-8", "replace"), value.decode()]).encode() + b"\n")
+                self._open_count += 1
+            if self._open is not None:
+                self._open.flush()
+            self._failing = False
+        except OSError as exc:
+            self.dropped += len(records)
+            if not self._failing:
+                log.error("cannot write to the spool in %s (%s); events are being dropped", self.dir, exc)
+            self._failing = True
+            self._close_open()  # what follows starts a new file, not the end of half a line
         while self.size() > self.limit and len(self.files()) > 1:
             oldest = self.files()[0]
             with open(oldest, "rb") as fh:
@@ -212,8 +223,11 @@ class Spool:
 
     def _close_open(self) -> None:
         if self._open is not None:
-            self._open.close()
-            self._open = None
+            handle, self._open = self._open, None
+            try:
+                handle.close()  # writes what is buffered, so a full disk fails here too
+            except OSError:
+                pass
 
     def close(self) -> None:
         self._close_open()
@@ -227,11 +241,21 @@ class Spool:
             return None
         if self._open is not None and Path(self._open.name) == files[0]:
             self._close_open()  # sending the file being written: start a new one for what follows
+        records, bad = [], 0
         with open(files[0], "rb") as fh:
-            rows = [json.loads(line) for line in fh if line.strip()]
-        # 0.5.0 spooled [key, value], all for the event topic.
-        return files[0], [(r[0], r[1].encode(), r[2].encode()) if len(r) == 3 else (default_topic, r[0].encode(), r[1].encode())
-                          for r in rows]
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                    # 0.5.0 spooled [key, value], all for the event topic.
+                    topic, key, value = r if len(r) == 3 else (default_topic, *r)
+                    records.append((topic, key.encode(), value.encode()))
+                except (ValueError, TypeError, AttributeError):
+                    bad += 1  # half a line, from a crash or a full disk: the rest is still good
+        if bad:
+            log.warning("spool file %s: skipping %d unreadable line(s)", files[0].name, bad)
+        return files[0], records
 
 
 def _safe_name(name: str) -> str:

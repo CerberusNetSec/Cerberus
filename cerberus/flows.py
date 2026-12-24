@@ -42,6 +42,11 @@ _FIELDS = {
     40005: "fw_event",  # NetFlow v9 NSEL (Cisco ASA)
 }
 _ADDRESSES = {8, 12, 27, 28}
+_SOURCES, _DESTINATIONS = {8, 27}, {12, 28}
+# Ports above 1023 that are a service's, not a client's, whichever end they are on.
+_SERVICE_PORTS = frozenset({
+    1080, 1194, 1433, 1521, 1812, 1813, 1883, 2049, 2375, 3128, 3306, 3389, 4500, 5060, 5061, 5432, 5900, 5985, 5986,
+    6379, 6443, 8000, 8080, 8443, 8883, 8888, 9092, 9100, 9200, 9443, 27017, 51820})
 
 
 def _uint(data: bytes) -> int:
@@ -55,6 +60,22 @@ def _address(data: bytes) -> str:
         address = ipaddress.IPv6Address(data)
         return str(address.ipv4_mapped or address)
     return ""
+
+
+def _is_reply(raw: dict, proto: str) -> bool:
+    """Whether a one-way record is the answering half of a connection. NetFlow exports each
+    direction by itself; read as a connection of its own, a server's answers to one client
+    look like that server scanning the client's ports."""
+    sport, dport = raw.get("src_port"), raw.get("dst_port")
+    if proto not in ("tcp", "udp") or not sport or not dport:
+        return False
+    if raw.get("fw_event") or "initiator_bytes" in raw or "responder_bytes" in raw:
+        return False  # two-way records are written from the side that opened the connection
+    if proto == "tcp" and raw.get("tcp_flags", 0) & 0x12 == 0x02:
+        return False  # SYN and never an ACK: an attempt, whatever its source port claims
+    if dport < 1024 or dport in _SERVICE_PORTS:
+        return False
+    return sport < 1024 or sport in _SERVICE_PORTS or sport < 32768 <= dport
 
 
 def _finish(raw: dict, version: int) -> dict | None:
@@ -90,13 +111,16 @@ def _finish(raw: dict, version: int) -> dict | None:
         out["fw_event"] = event
     dropped = raw.get("forwarding_status", 0) >> 6 == 2  # IPFIX: 0b10xxxxxx is "dropped"
     out["action"] = "block" if event == "denied" or dropped else "allow"
+    if _is_reply(raw, out.get("proto", "")):
+        out["reply"] = True
     return out
 
 
 class FlowDecoder:
     def __init__(self, max_templates: int = MAX_TEMPLATES):
         self.max_templates = max_templates
-        # (exporter, version, domain, template id) -> [(field id, length)], or None for an options template
+        # (exporter, version, domain, template id) -> [(field id, length)], or None for a template
+        # whose records are not flows (options, or no addresses)
         self.templates: dict[tuple, list | None] = {}
         self.no_template = 0  # records that arrived before their template
 
@@ -198,7 +222,7 @@ class FlowDecoder:
                     self.no_template += 1
                     continue
                 fields = self.templates[key]
-                if fields:  # None: an options template (sampling rates and the like), not flows
+                if fields:  # None: sampling rates and the like, not flows
                     out.extend(self._records(body, fields, version))
         return out
 
@@ -209,6 +233,9 @@ class FlowDecoder:
             pos += 4
             if template_id < 256:
                 return  # padding
+            if version == 10 and count == 0:  # a withdrawal: the exporter no longer uses this template
+                self.templates.pop((exporter, version, domain, template_id), None)
+                continue
             if options:
                 if version == 9:  # scope length and option length, in bytes of field specifiers
                     scope_length = count
@@ -230,8 +257,13 @@ class FlowDecoder:
                 if version == 10 and field_id & 0x8000:
                     pos += 4  # enterprise number: not an element we read
                     field_id = 0
-                fields.append((field_id, length))
-            self._remember((exporter, version, domain, template_id), None if options else fields)
+                if length:  # an empty field carries nothing, and a record of only those would never end
+                    fields.append((field_id, length))
+            # Without both addresses a record is not a flow. Requiring them also gives every
+            # record a real size, so a crafted template cannot make one datagram expensive.
+            ids = {f for f, _ in fields}
+            flow = not options and ids & _SOURCES and ids & _DESTINATIONS
+            self._remember((exporter, version, domain, template_id), fields if flow else None)
 
 
 def flow_message(record: dict) -> bytes:

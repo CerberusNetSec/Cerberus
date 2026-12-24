@@ -51,8 +51,10 @@ def parse_syslog(data: bytes | str) -> dict:
     if isinstance(data, bytes):
         text = data[:MAX_MESSAGE].decode("utf-8", errors="replace")
     else:
-        text = data[:MAX_MESSAGE]
+        text = data[:MAX_MESSAGE].encode("utf-8", errors="replace").decode("utf-8")
     text = text.strip("\r\n\x00 ")
+    if "\x00" in text:
+        text = text.replace("\x00", "")  # PostgreSQL text cannot hold one
 
     pri = 13  # user.notice, the RFC default when PRI is missing
     m = _PRI.match(text)

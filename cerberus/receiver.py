@@ -239,9 +239,16 @@ class SyslogReceiver:
                         if ch == b" ":
                             break
                         digits += ch
-                    if not digits.isdigit() or not 0 < int(digits) <= MAX_MESSAGE:
+                    if not digits.isdigit() or not int(digits):
                         break  # not a framing we understand; drop the connection
-                    self.submit(await reader.readexactly(int(digits)), ip)
+                    # A longer message keeps its start, like one over UDP; the rest is read past,
+                    # so the connection and the messages behind it carry on.
+                    length = int(digits)
+                    data = await reader.readexactly(min(length, MAX_MESSAGE))
+                    left = length - len(data)
+                    while left:
+                        left -= len(await reader.readexactly(min(left, MAX_MESSAGE)))
+                    self.submit(data, ip)
                 else:
                     # Non-transparent framing: one message per line.
                     try:

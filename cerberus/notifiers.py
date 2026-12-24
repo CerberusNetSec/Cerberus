@@ -468,9 +468,12 @@ class Notifier:
         """Send from the outbox: notifications whose alerts are stored. Only the active
         processor runs this, so each is sent once (a crash between sending and recording
         it can send one again)."""
-        await self.reload()
+        loaded = False
         while True:
             try:
+                if not loaded:
+                    await self.reload()
+                    loaded = True
                 await self.send_due()
             except asyncio.CancelledError:
                 raise

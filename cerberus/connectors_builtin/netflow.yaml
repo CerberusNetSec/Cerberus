@@ -18,6 +18,13 @@ rules:
     rename: {in_if: interface, out_if: out_interface}
     set: {event_type: session_end}
 
+  # The answering half of a connection, exported by itself: stored, but not a connection of its own.
+  - name: flow-reply
+    when: {message: '"reply":true'}
+    parser: json
+    rename: {in_if: interface, out_if: out_interface}
+    set: {event_type: flow_reply}
+
   - name: flow
     parser: json
     rename: {in_if: interface, out_if: out_interface}

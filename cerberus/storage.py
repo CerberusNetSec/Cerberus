@@ -11,9 +11,31 @@ thread. Rows are plain dicts.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 
 TOTAL = "*"  # stats_minute row holding the sum over all devices, so charts read one row per minute
+DETAILS_MAX = 4000  # characters of JSON kept with an alert
+
+
+def details_json(details: dict) -> str:
+    """An alert's details as JSON of at most DETAILS_MAX characters. Too long: lists and texts
+    are shortened. Never cut mid-way, which would leave something that is not JSON."""
+    text = json.dumps(details)
+    for keep in (50, 20, 5, 0):
+        if len(text) <= DETAILS_MAX:
+            return text
+        details = {k: v[:keep] if isinstance(v, list) else v[:200] if isinstance(v, str) else v
+                   for k, v in details.items()}
+        text = json.dumps(details)
+    return text if len(text) <= DETAILS_MAX else "{}"
+
+
+def unstorable(exc: Exception) -> bool:
+    """Whether a failed write failed because of what was in it, so trying again cannot help
+    (as against storage being away, locked or full)."""
+    return isinstance(exc, (ValueError, TypeError, OverflowError)) or type(exc).__name__ in (
+        "DataError", "IntegrityError", "InterfaceError", "ProgrammingError")
 
 
 class QueryTimeout(Exception):
@@ -263,7 +285,8 @@ class Store:
 
     # --- the pipeline's writes ----------------------------------------------------------
     def write_batch(self, batch: Batch) -> None:
-        """Write one Batch atomically."""
+        """Write one Batch: atomically, or emptying each part of the batch once it is stored,
+        so that writing the same batch again after a failure stores nothing twice."""
         raise NotImplementedError
 
     def prune(self, now: float, retention_days: int, max_events: int, alert_days: int) -> int:

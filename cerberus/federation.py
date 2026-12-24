@@ -25,6 +25,7 @@ import httpx
 
 from . import __version__
 from .models import SEVERITIES, Candidate
+from .storage import details_json
 
 log = logging.getLogger("cerberus.federation")
 
@@ -273,7 +274,7 @@ class Central:
             "entity": _text(alert.get("entity"), 300), "src_ip": _text(alert.get("src_ip"), 64) or None,
             "device": _text(alert.get("device"), 128), "count": int(_num(alert.get("count"), 1)),
             "status": alert.get("status") if alert.get("status") in REPORTED_STATUSES else "open",
-            "details": json.dumps(details if isinstance(details, dict) else {})[:4000],
+            "details": details_json(details if isinstance(details, dict) else {}),
         }
 
     def set_status(self, ids: list[int], status: str) -> int:

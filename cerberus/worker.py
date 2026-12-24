@@ -80,6 +80,11 @@ class DetectionWorker:
         self._owned = assigned
         now = time.time()
         await asyncio.to_thread(self.reset, now)
+        # The replay brings back records this process has already seen, for the partitions it
+        # keeps through a rebalance. Remembered as seen, they would be skipped as copies and
+        # their windows would stay empty.
+        duplicates, self.dedup = self.dedup.duplicates, Deduplicator()
+        self.dedup.duplicates = duplicates
         self.rebuilds += 1
         replay = await self.source.rewind(assigned, self.cfg.worker_replay_minutes * 60)
         log.info("worker %s: %d partition(s); rebuilding state from %d record(s) on the bus", self.name,
@@ -159,7 +164,10 @@ class DetectionWorker:
     async def _ticks(self) -> None:
         while True:
             await asyncio.sleep(10)
-            await self.publisher.publish(self.tick(time.time()))
+            try:
+                await self.publisher.publish(self.tick(time.time()))
+            except Exception:
+                log.exception("periodic detection work failed")
 
     async def _settings(self) -> None:
         while True:

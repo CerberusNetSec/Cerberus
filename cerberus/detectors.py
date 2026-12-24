@@ -569,6 +569,7 @@ class Baselines:
     """Shared between RateAnomaly and DeviceSilent."""
 
     ALPHA = 0.05
+    max_devices = 5000  # raised by the engine to CERBERUS_MAX_DEVICES
 
     def __init__(self):
         self.devices: dict[str, _Baseline] = {}
@@ -577,7 +578,7 @@ class Baselines:
     def observe(self, ev: Event, now: float) -> None:
         base = self.devices.get(ev.device)
         if base is None:
-            if len(self.devices) >= 5000:
+            if len(self.devices) >= self.max_devices:
                 return
             base = self.devices[ev.device] = _Baseline()
         base.current[0] += 1

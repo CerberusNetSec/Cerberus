@@ -10,7 +10,7 @@ priority: 27
 
 match:
   raw:
-    - '\b(?:input|forward|output|prerouting|postrouting|srcnat|dstnat|[\w-]+): in:\S+ out:(?:\(unknown 0\)|\S+?),? (?:connection-state|src-mac|proto)\b'
+    - '\b(?:input|forward|output|prerouting|postrouting|srcnat|dstnat|[\w-]{1,64}): in:\S{1,64} out:(?:\(unknown 0\)|\S{1,64}?),? (?:connection-state|src-mac|proto)\b'
     - '\b(?:system|interface|account),(?:info|warning|error|critical)(?:,\w+)* '
     - '\|MikroTik\|'
 
@@ -19,7 +19,7 @@ rules:
   #   proto TCP (SYN), 203.0.113.5:51515->198.51.100.10:22, len 60
   - name: firewall
     source: raw
-    pattern: '(?:(?P<prefix>[^\s:]+(?: [^\s:]+)*?) )?(?P<chain>[\w-]+): in:(?P<interface>\S+?),? out:(?P<out_interface>\(unknown 0\)|[^,\s]+),?.*?\bproto (?P<proto>[A-Za-z0-9]+)(?: \([^)]*\))?, (?:\[?(?P<src_ip>[0-9a-fA-F.:]+?)\]?(?::(?P<src_port>\d+))?->\[?(?P<dst_ip>[0-9a-fA-F.:]+?)\]?(?::(?P<dst_port>\d+))?)(?:,|\s|$)'
+    pattern: '(?:(?P<prefix>[^\s:]{1,64}(?: [^\s:]{1,64}){0,7}?) )?(?P<chain>[\w-]{1,64}): in:(?P<interface>\S{1,64}?),? out:(?P<out_interface>\(unknown 0\)|[^,\s]{1,64}),?.{0,300}?\bproto (?P<proto>[A-Za-z0-9]+)(?: \([^)]*\))?, (?:\[?(?P<src_ip>[0-9a-fA-F.:]+?)\]?(?::(?P<src_port>\d+))?->\[?(?P<dst_ip>[0-9a-fA-F.:]+?)\]?(?::(?P<dst_port>\d+))?)(?:,|\s|$)'
     extract:
       - from: prefix
         patterns: ['(?i)(?P<action>drop|block|deny|reject|accept|allow|permit|pass)']
@@ -43,13 +43,13 @@ rules:
   # system,info filter rule added by admin / address changed by winbox-3.40/tcp-msg(winbox):admin@10.0.0.9 (...)
   - name: config-change
     source: raw
-    pattern: '\b(?P<detail>[\w -]+? (?:added|changed|removed|moved)) by (?:[\w.\-/():]+:)?(?P<user>[^@\s()]+)(?:@(?P<src_ip>[0-9a-fA-F.:]+))?'
+    pattern: '\b(?P<detail>[\w -]{1,100}? (?:added|changed|removed|moved)) by (?:[\w.\-/():]{1,100}:)?(?P<user>[^@\s()]{1,100})(?:@(?P<src_ip>[0-9a-fA-F.:]+))?'
     set: {event_type: config_change}
 
   # interface,info ether2 link down / ether2 link up (speed 1G, full duplex)
   - name: link
     source: raw
-    pattern: '\b(?P<interface>[\w.\-]+) link (?P<state>up|down)\b'
+    pattern: '\b(?P<interface>[\w.\-]{1,64}) link (?P<state>up|down)\b'
     set: {event_type: link_state}
 
   - name: event

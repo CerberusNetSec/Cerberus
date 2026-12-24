@@ -21,7 +21,7 @@ from .detectors import NewDevice, RateAnomaly, build_detectors
 from .models import Candidate, Event, sev_rank
 from .notifiers import Notifier
 from .state import decode, encode
-from .storage import TOTAL, Batch
+from .storage import TOTAL, Batch, details_json, unstorable
 from .syslog_parser import parse_syslog
 
 log = logging.getLogger("cerberus.engine")
@@ -29,6 +29,7 @@ log = logging.getLogger("cerberus.engine")
 QUEUE_SIZE = 50_000
 TOP_KEYS_PER_MINUTE = 20_000
 MAX_PENDING_EVENTS = 200_000  # events waiting to be written; beyond this the disk is not keeping up
+HELD_MAX_SECONDS = 3600  # how long a write that keeps failing is tried again
 STATE_KEY = "engine_state"  # settings row holding the detectors' working state
 STATE_VERSION = 1
 STATE_SAVE_SECONDS = 300
@@ -158,9 +159,13 @@ class AlertManager:
         self.next_id = self.db.alert_next_id()
         rows = self.db.alerts_active_since((time.time() if now is None else now) - self.cooldown)
         for row in rows:
+            try:
+                details = json.loads(row["details"] or "{}")
+            except ValueError:  # cut short by a version before 1.2.1
+                details = {}
             self.active[f"{row['detector']}|{row['entity']}"] = _Active(
                 row["id"], row["severity"], row["last_seen"], row["count"], row["status"],
-                row["description"], json.loads(row["details"] or "{}"),
+                row["description"], details,
             )
 
     def raise_(self, c: Candidate, now: float) -> None:
@@ -181,7 +186,7 @@ class AlertManager:
         self.active[key] = _Active(alert_id, c.severity, now, 1, "open", c.description, c.details)
         self.new_rows.append((
             alert_id, now, now, c.detector, c.severity, c.title[:200], c.description[:1000],
-            c.entity[:300], c.src_ip, c.device, 1, "open", json.dumps(c.details)[:4000],
+            c.entity[:300], c.src_ip, c.device, 1, "open", details_json(c.details),
         ))
         log.info("ALERT [%s] %s", c.severity, c.title)
         self.notifier.notify(self._as_alert(alert_id, c, now))
@@ -200,7 +205,7 @@ class AlertManager:
             if cur.dirty:
                 cur.dirty = False
                 updates.append((cur.last_seen, cur.count, cur.severity, cur.description[:1000],
-                                json.dumps(cur.details)[:4000], stamp, cur.id))
+                                details_json(cur.details), stamp, cur.id))
         new_rows, self.new_rows = self.new_rows, []
         return [(*row, stamp) for row in new_rows], updates
 
@@ -230,6 +235,7 @@ class Engine:
         self.by_id = {d.id: d for d in self.detectors}
         self._for_type: dict[str, list] = {}  # event type -> detectors that read it, in order
         self.baselines = next(d for d in self.detectors if isinstance(d, RateAnomaly)).baselines
+        self.baselines.max_devices = max(self.baselines.max_devices, cfg.max_devices)
         self.new_device: NewDevice = self.by_id["new_device"]  # type: ignore[assignment]
         self.correlation = self.by_id["correlation"]
         self.hostile = self.by_id["hostile_allowed"]
@@ -253,6 +259,11 @@ class Engine:
         self._sample = 0
         self.parse_errors = 0
         self._events: list[tuple] = []
+        # A batch taken from the buffers and not yet stored: (batch, bus offsets, candidate
+        # offsets, since when). It is written before anything newer is taken.
+        self._held: tuple | None = None
+        self._writing: asyncio.Future | None = None  # the write in progress, which outlives a cancelled flush
+        self.flush_failures = 0  # writes that failed since the last one that worked
         self._stats: dict[tuple[int, str], list[int]] = {}
         self._tops: deque = deque(maxlen=60)  # (minute, Counter(src), Counter(port))
         self._rate: deque = deque(maxlen=7)
@@ -451,6 +462,8 @@ class Engine:
     async def _consume(self) -> None:
         """Processor mode: parsed events from the collectors, through the bus."""
         while True:
+            while self.flush_failures and len(self._events) >= MAX_PENDING_EVENTS // 2:
+                await asyncio.sleep(0.5)  # storage is away: leave the events on the bus, which keeps them
             try:
                 records = await self.source.batch()
             except asyncio.CancelledError:
@@ -493,8 +506,11 @@ class Engine:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         while not self.queue.empty():
-            self._process(*self.queue.get_nowait())
-        await self._flush()
+            self._safe_process(self.queue.get_nowait())
+        try:
+            await self._flush()
+        except Exception:
+            log.exception("the last write before stopping failed")
         await self.save_state_async()
 
     # --- intake ----------------------------------------------------------
@@ -641,6 +657,57 @@ class Engine:
 
     # --- background loops ------------------------------------------------
     async def _flush(self) -> None:
+        """Store what has gathered. A batch that could not be stored is kept and tried again
+        first, so a database that restarts costs nothing but time."""
+        if self._held is not None:
+            await self._write_held()
+        self._held = self._gather()
+        await self._write_held()
+
+    async def _write_held(self) -> None:
+        batch, offsets, candidate_offsets, since = self._held
+        if batch:
+            started = time.perf_counter()
+            if self._writing is None:
+                self._writing = asyncio.ensure_future(asyncio.to_thread(self.db.write_batch, batch))
+            try:
+                # Shielded: a flush cancelled at shutdown leaves the write running, and the
+                # final flush waits for it instead of writing the same batch again.
+                await asyncio.shield(self._writing)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._writing = None
+                self.flush_failures += 1
+                if unstorable(exc) or time.time() - since > HELD_MAX_SECONDS:
+                    self._give_up(batch, exc)
+                raise
+            self._writing = None
+            self._held = (Batch(), offsets, candidate_offsets, since)  # stored; only the commit is left
+            self.flush_failures = 0
+            self.flush_seconds = time.perf_counter() - started
+        if offsets and offsets != self._committed:
+            # Only now that the events are stored may the bus forget them.
+            await self.source.commit(offsets)
+            self._committed = offsets
+        if candidate_offsets and candidate_offsets != self._committed_candidates:
+            await self.candidates.commit(candidate_offsets)  # the alerts they became are stored
+            self._committed_candidates = candidate_offsets
+        self._held = None
+
+    def _give_up(self, batch: Batch, exc: Exception) -> None:
+        """A batch storage will not take. Its events go first (one of them is the likely
+        cause) so that its alerts can still be stored; if they cannot either, all of it."""
+        if batch.events:
+            log.error("dropping %d events that could not be stored: %s", len(batch.events), exc)
+            self.unwritten += len(batch.events)
+            batch.events = []
+        else:
+            log.error("dropping a write of %d new alerts that could not be stored: %s", len(batch.new_alerts), exc)
+            for name in ("stats", "devices", "ports", "new_alerts", "alert_updates", "notices", "suppression_hits"):
+                setattr(batch, name, [])
+
+    def _gather(self) -> tuple:
         # The bus position that matches what is about to be written: nothing below
         # awaits before the buffers are swapped, so no event slips between the two.
         offsets = self.source.snapshot() if self.source else {}
@@ -657,7 +724,6 @@ class Engine:
             total[1] += v[1]
         for minute, v in totals.items():
             stats[(minute, TOTAL)] = v
-        started = time.perf_counter()
         new_alerts, alert_updates = self.alerts.drain()
         batch = Batch(
             events=events,
@@ -669,32 +735,29 @@ class Engine:
             suppression_hits=[(n, last, sid) for sid, (n, last) in self._suppression_hits.items()],
         )
         self._suppression_hits = {}
-        if batch:
-            await asyncio.to_thread(self.db.write_batch, batch)
-            self.flush_seconds = time.perf_counter() - started
-        if offsets and offsets != self._committed:
-            # Only now that the events are stored may the bus forget them.
-            await self.source.commit(offsets)
-            self._committed = offsets
-        if candidate_offsets and candidate_offsets != self._committed_candidates:
-            await self.candidates.commit(candidate_offsets)  # the alerts they became are stored
-            self._committed_candidates = candidate_offsets
+        return batch, offsets, candidate_offsets, time.time()
 
     async def _flush_loop(self) -> None:
         while True:
             await asyncio.sleep(1)
             try:
                 await self._flush()
-            except Exception:
-                log.exception("flush failed")
+            except Exception as exc:
+                if self.flush_failures <= 1:
+                    log.exception("could not write to storage; keeping it to try again")
+                elif self.flush_failures % 60 == 0:
+                    log.error("still cannot write to storage (%d attempts): %s", self.flush_failures, exc)
 
     async def _tick_loop(self) -> None:
         while True:
             await asyncio.sleep(10)
             now = time.time()
             self._rate.append((now, self.received))
-            self.tick(now)
-            self.notifier.tick()
+            try:
+                self.tick(now)
+                self.notifier.tick()
+            except Exception:  # one bad tick must not end silence detection and the rest for good
+                log.exception("periodic detection work failed")
 
     def tick(self, now: float, replay: bool = False) -> None:
         """Time-based work: windows expire, baselines roll, silent devices are noticed.

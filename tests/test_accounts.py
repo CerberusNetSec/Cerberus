@@ -263,3 +263,12 @@ def test_a_default_role_admits_everyone_else(tmp_path):
     c, _ = sign_in(app, idp)
     assert c.get("/api/me").json()["user"]["role"] == "viewer"
     db.close()
+
+
+def test_changing_your_password_signs_everyone_else_out(rig):
+    app, _db, _admin = rig
+    mine, stolen = client(app, "vera", PASSWORD), client(app, "vera", PASSWORD)
+    r = mine.post("/api/me/password", json={"current": PASSWORD, "new": "another long passphrase"})
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert mine.get("/api/alerts").status_code == 200  # this browser carries on
+    assert stolen.get("/api/alerts").status_code == 401

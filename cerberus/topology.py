@@ -16,11 +16,15 @@ _ABBREVIATIONS = [
     ("twentyfivegige", "twe"), ("tengigabitethernet", "te"), ("gigabitethernet", "gi"),
     ("fastethernet", "fa"), ("port-channel", "po"), ("ethernet", "eth"),
 ]
-_FIREWALL = re.compile(r"firewall|fortigate|fortios|pan-os|palo alto|opnsense|pfsense|sonicwall|asa\b", re.I)
+_FIREWALL = re.compile(r"firewall|fortigate|fortios|pan-os|palo alto|opnsense|pfsense|sonicwall|sonicos|"
+                       r"check ?point|sophos|watchguard|firebox|asa\b", re.I)
 _SWITCH = re.compile(r"switch|catalyst|\bios\b|nx-os|procurve|aruba|rtl83|bridge", re.I)
 _AP = re.compile(r"access point|\bap\b|unifi|wireless|aironet", re.I)
 _KIND_BY_CONNECTOR = {"opnsense": "firewall", "paloalto": "firewall", "fortinet": "firewall",
-                      "cisco_ios": "switch", "rtl_playground": "switch"}
+                      "cisco_asa": "firewall", "checkpoint": "firewall", "sonicwall": "firewall",
+                      "sophos": "firewall", "watchguard": "firewall",
+                      "cisco_ios": "switch", "rtl_playground": "switch", "cisco_nxos": "switch",
+                      "arista": "switch", "extreme": "switch", "dell_brocade": "switch"}
 
 
 def norm_port(name: str) -> str:

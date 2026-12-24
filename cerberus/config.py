@@ -34,6 +34,16 @@ def _kafka_security(text: str) -> str:
     return value
 
 
+MODES = ("all", "collector", "processor", "detector")
+
+
+def _mode(text: str) -> str:
+    value = text.strip().lower() or "all"
+    if value not in MODES:  # running a mistyped "collector" as a whole Cerberus would hide the mistake
+        raise ValueError(f"CERBERUS_MODE must be one of {', '.join(MODES)}")
+    return value
+
+
 FAMILIES = ("source", "target", "pair", "port", "account")
 
 
@@ -179,7 +189,7 @@ class Config:
             site_silent_minutes=_int("CERBERUS_SITE_SILENT_MINUTES", 5),
             postgres_url=_secret("CERBERUS_POSTGRES_URL"),
             clickhouse_url=_secret("CERBERUS_CLICKHOUSE_URL"),
-            mode=env("CERBERUS_MODE", "all").lower() if env("CERBERUS_MODE", "all").lower() in ("all", "collector", "processor", "detector") else "all",
+            mode=_mode(env("CERBERUS_MODE", "")),
             kafka_bootstrap=env("CERBERUS_KAFKA_BOOTSTRAP", ""),
             kafka_topic=env("CERBERUS_KAFKA_TOPIC", "cerberus.events"),
             kafka_group=env("CERBERUS_KAFKA_GROUP", "cerberus-processor"),
